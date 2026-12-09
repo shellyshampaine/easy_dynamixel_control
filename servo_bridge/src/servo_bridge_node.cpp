@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
@@ -18,6 +19,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/int32_multi_array.hpp>
 
 #include "servo_bridge/msg/setpoint_reached.hpp"
 
@@ -29,7 +31,50 @@ using namespace std::chrono_literals;
 
 constexpr size_t kMaxServos = 3;  // configured slots: joint1, joint2, gripper - matches SetpointReached.msg
 constexpr double kTickToRad = 2.0 * M_PI / 4096.0;              // 12-bit encoder, one turn
-constexpr double kRawVelToRadS = 0.229 * 2.0 * M_PI / 60.0;    // 1 raw unit = 0.229 rpm
+constexpr int32_t kRawPosUnavailable = -1;  // arm/raw_position value for a missing servo (ticks are 0..4095)
+
+// Joint calibration and hard limits, per slot: joint1, joint2, gripper. Fixed here on purpose
+// (not parameters). All values on arm/joint_states and arm/goal are in this joint frame:
+//
+//   value = direction * (tick - zero_tick) * units_per_tick
+//   tick  = zero_tick + direction * value / units_per_tick
+//
+// Arm joints are in radians (units_per_tick = 2*pi/4096). The gripper is a normalized
+// opening, 0 = closed .. 1 = open. Any arm/goal with a value outside [min, max] is rejected
+// as a whole.
+struct JointCalib {
+  int32_t zero_tick;      // raw encoder tick at value 0
+  int direction;          // +1: value grows with tick, -1: value shrinks as tick grows
+  double units_per_tick;  // value change per encoder tick
+  double min;             // [rad] for arm joints, [0..1] for the gripper
+  double max;
+};
+constexpr int32_t kGripperClosedTick = 1800;  // value 0
+constexpr int32_t kGripperOpenTick = 1200;    // value 1
+
+constexpr std::array<JointCalib, kMaxServos> kJoints = {{
+    // joint1: upright (tick 2041) = pi/2, tick 3065 = 0; +-pi/2 around upright -> ticks 1017..3065
+    {3065, -1, kTickToRad, 0.0, M_PI},
+    // joint2: tick 1835 = 0; +-pi/2 around it -> ticks 811..2859
+    {1835, +1, kTickToRad, -M_PI / 2.0, M_PI / 2.0},
+    // gripper: tick 1800 = 0 (closed), tick 1200 = 1 (open); only ticks 1200..1800 reachable
+    {kGripperClosedTick, -1, 1.0 / (kGripperClosedTick - kGripperOpenTick), 0.0, 1.0},
+}};
+
+// Converts a raw Present Velocity (1 unit = 0.229 rpm) to encoder ticks per second.
+constexpr double kRawVelToTickS = 0.229 / 60.0 * 4096.0;
+
+constexpr double tickToValue(const JointCalib& j, long tick) {
+  return j.direction * static_cast<double>(tick - j.zero_tick) * j.units_per_tick;
+}
+inline long valueToTick(const JointCalib& j, double value) {
+  return j.zero_tick + j.direction * std::lround(value / j.units_per_tick);
+}
+constexpr double rawVelToValue(const JointCalib& j, long raw_vel) {
+  return j.direction * static_cast<double>(raw_vel) * kRawVelToTickS * j.units_per_tick;
+}
+// Slack for float round-off, so e.g. a typed 3.141592653589793 still counts as +pi.
+constexpr double kLimitEpsilon = 1e-9;
 
 // Opens the port raw at 115200 baud. read() returns after 0.1 s without data.
 int openSerial(const std::string& port, std::string& err) {
@@ -69,7 +114,6 @@ public:
         "joint_names", std::vector<std::string>{"arm_joint1", "arm_joint2", "gripper"});
     const auto ids = declare_parameter<std::vector<int64_t>>(
         "servo_ids", std::vector<int64_t>{1, 2, 3});
-    center_tick_ = declare_parameter<int64_t>("center_tick", 2048);
     settle_timeout_ = std::chrono::duration_cast<SteadyClock::duration>(
         std::chrono::duration<double>(declare_parameter<double>("settle_timeout", 0.3)));
     rx_timeout_ = std::chrono::duration_cast<SteadyClock::duration>(
@@ -86,6 +130,7 @@ public:
 
     state_pub_ = create_publisher<sensor_msgs::msg::JointState>("arm/joint_states", 10);
     reached_pub_ = create_publisher<msg::SetpointReached>("arm/setpoint_reached", 10);
+    raw_pos_pub_ = create_publisher<std_msgs::msg::Int32MultiArray>("arm/raw_position", 10);
     goal_sub_ = create_subscription<sensor_msgs::msg::JointState>(
         "arm/goal", 10,
         [this](sensor_msgs::msg::JointState::ConstSharedPtr m) { onGoal(*m); });
@@ -285,6 +330,10 @@ private:
     sensor_msgs::msg::JointState js;
     js.header.stamp = now();
     std::array<bool, kMaxServos> reached{};  // false unless the servo reports in fine
+    // Raw Present Position ticks exactly as the motor reports them, in servo_ids order.
+    // kRawPosUnavailable for servos that are not connected or did not answer this cycle.
+    std::array<int32_t, kMaxServos> raw_pos;
+    raw_pos.fill(kRawPosUnavailable);
     const auto t = SteadyClock::now();
 
     int id = 0, moving = 0, hwerr = 0;
@@ -306,9 +355,11 @@ private:
                                "%s (ID %d) hardware error 0x%02X", s.name.c_str(), id, hwerr);
         }
 
+        raw_pos[idx] = static_cast<int32_t>(pos);
+
         js.name.push_back(s.name);
-        js.position.push_back(static_cast<double>(pos - center_tick_) * kTickToRad);
-        js.velocity.push_back(static_cast<double>(vel) * kRawVelToRadS);
+        js.position.push_back(tickToValue(kJoints[idx], pos));
+        js.velocity.push_back(rawVelToValue(kJoints[idx], vel));
 
         // The MOVING flag can lag a fresh goal by a cycle, so after a goal wait until motion is
         // seen (or settle_timeout passes without any: already there, or blocked) before
@@ -328,8 +379,16 @@ private:
     r.joint2 = reached[1];
     r.gripper = reached[2];
 
+    std_msgs::msg::Int32MultiArray raw;
+    raw.layout.dim.resize(1);
+    raw.layout.dim[0].label = "joint1_joint2_gripper";
+    raw.layout.dim[0].size = kMaxServos;
+    raw.layout.dim[0].stride = kMaxServos;
+    raw.data.assign(raw_pos.begin(), raw_pos.end());
+
     state_pub_->publish(js);
     reached_pub_->publish(r);
+    raw_pos_pub_->publish(raw);
   }
 
   // ------------------------------------------------------------ ROS -> serial
@@ -396,8 +455,18 @@ private:
       }
 
       for (size_t k = 0; k < kMaxServos; ++k) {
-        if (has_goal[k] && !std::isfinite(goal[k])) {
+        if (!has_goal[k]) continue;
+        if (!std::isfinite(goal[k])) {
           reject("non-finite position for " + servos_[k].name);
+          return;
+        }
+        const JointCalib& lim = kJoints[k];
+        if (goal[k] < lim.min - kLimitEpsilon || goal[k] > lim.max + kLimitEpsilon) {
+          char why[160];
+          std::snprintf(why, sizeof(why), "%s = %.4f is outside its limits [%.4f, %.4f]%s",
+                        servos_[k].name.c_str(), goal[k], lim.min, lim.max,
+                        k == kMaxServos - 1 ? " (0 = closed, 1 = open)" : " rad");
+          reject(why);
           return;
         }
       }
@@ -407,7 +476,7 @@ private:
       for (size_t k = 0; k < kMaxServos; ++k) {
         if (!has_goal[k]) continue;
         Servo& s = servos_[k];
-        const long ticks = std::lround(goal[k] / kTickToRad) + center_tick_;
+        const long ticks = valueToTick(kJoints[k], goal[k]);
         cmds += "G " + std::to_string(s.id) + " " + std::to_string(ticks) + "\n";
         s.goal_pending = true;
         s.goal_time = t;
@@ -431,7 +500,6 @@ private:
   }
 
   std::string port_;
-  int64_t center_tick_ = 2048;
   SteadyClock::duration settle_timeout_{};
   SteadyClock::duration rx_timeout_{};
 
@@ -451,6 +519,7 @@ private:
 
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr state_pub_;
   rclcpp::Publisher<msg::SetpointReached>::SharedPtr reached_pub_;
+  rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr raw_pos_pub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr goal_sub_;
 };
 
