@@ -20,10 +20,10 @@ ros2 topic pub --once /arm/goal sensor_msgs/msg/JointState \
   "{name: [arm_joint1, arm_joint2], position: [0.5, -0.5]}"
 ```
 
-or 
+or (position "arm with open gripper pointing upright" below)
 
 ```bash
-ros2 topic pub --once /arm/goal sensor_msgs/msg/JointState "{position: [0.5, -0.5]}"
+ros2 topic pub --once /arm/goal sensor_msgs/msg/JointState "{position: [1.57, 0.0, 1.0]}"
 ```
 
 ### Echoing joint states
@@ -36,4 +36,9 @@ ros2 topic echo /arm/joint_states --field position # echo only position
 ### Echoing if the joints reached the goals
 ```bash
 ros2 topic echo /arm/setpoint_reached
+```
+
+### Echoing raw joint position in encoder increments
+```bash
+ros2 topic echo /arm/raw_position
 ```
