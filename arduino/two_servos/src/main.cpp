@@ -64,10 +64,11 @@ bool configureServo(uint8_t id) {
            static_cast<long>(dxl.readControlTableItem(HARDWARE_ERROR_STATUS, id)),
            static_cast<long>(dxl.readControlTableItem(PRESENT_INPUT_VOLTAGE, id)));
 
+  // Torque must be off to change the operating mode. It is deliberately left off afterwards:
+  // the servo stays limp (movable by hand) until its first G command, which enables torque.
   dxl.torqueOff(id);
   dxl.setOperatingMode(id, OP_POSITION);
   dxl.writeControlTableItem(PROFILE_VELOCITY, id, PROFILE_VEL);
-  dxl.torqueOn(id);
   return true;
 }
 
@@ -122,7 +123,7 @@ void handleCommand(const char* line) {
   switch (cmd) {
     case 'G': {
       int32_t goal = std::clamp<int32_t>(value, 0, POS_MAX);
-      dxl.torqueOn(id);                // in case servo power dropped and came back
+      dxl.torqueOn(id);                // servos start limp; the first goal (or a power drop) needs this
       ok = dxl.setGoalPosition(id, goal);
       break;
     }
