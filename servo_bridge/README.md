@@ -8,6 +8,7 @@ Up to three servos: arm joint 1 (ID 1), arm joint 2 (ID 2), gripper (ID 3).
 |---|---|---|
 | `arm/joint_states` | `sensor_msgs/JointState` | published, ~20 Hz, connected joints only, position [rad] / velocity [rad/s] |
 | `arm/setpoint_reached` | `servo_bridge/SetpointReached` | published, ~20 Hz, `joint1` / `joint2` / `gripper` bools (false if not connected) |
+| `arm/raw_position` | `std_msgs/Int32MultiArray` | published, ~20 Hz, always 3 ints `[joint1, joint2, gripper]`: raw encoder ticks straight from the motors (0..4095), `-1` if not connected / no reply |
 | `arm/goal` | `sensor_msgs/JointState` | subscribed, goal position [rad] for **every connected** joint |
 
 ### Connected servos
@@ -26,10 +27,26 @@ To add a servo later, plug it in and **reset the board** (reset button, or replu
 A goal must contain exactly one position per **connected** joint: either with the names of all
 connected joints (any order) or with no names (then in `servo_ids` order, skipping joints that
 are not connected). Goals with the wrong number of positions, unknown, unconnected or repeated
-names, or NaN/inf values are ignored as a whole and logged as a warning; no servo moves.
+names, NaN/inf values, or a position outside the joint limits are ignored as a whole and logged as
+a warning; no servo moves.
 
-0 rad = encoder tick 2048 (`center_tick` parameter). Parameters are in
-[`config/servo_bridge.yaml`](config/servo_bridge.yaml).
+### Joint frame and limits
+
+Fixed in the code (`kJoints` in `src/servo_bridge_node.cpp`), not configurable at runtime.
+`arm/joint_states` and `arm/goal` both use this frame:
+`value = direction × (tick − zero_tick) × units_per_tick`.
+
+| Joint | Unit | Value 0 at tick | Direction | Limits | Tick range |
+|---|---|---|---|---|---|
+| joint1 (`arm_joint1`) | rad | 3065 (π/2 = 2041, upright) | −1 | 0 … π | 1017 … 3065 |
+| joint2 (`arm_joint2`) | rad | 1835 | +1 | −π/2 … +π/2 | 811 … 2859 |
+| gripper | opening, 0 … 1 | 1800 = 0 (closed) | −1 | 0 … 1 | 1200 (open) … 1800 (closed) |
+
+The gripper value is linear in ticks: `opening = (1800 − tick) / 600`, so 0.5 = tick 1500.
+Its velocity on `arm/joint_states` is in opening units per second.
+
+`arm/raw_position` is not affected: it always carries the motors' raw ticks.
+Other parameters are in [`config/servo_bridge.yaml`](config/servo_bridge.yaml).
 
 ## Build (inside the container)
 
