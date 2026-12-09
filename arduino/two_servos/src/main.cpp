@@ -19,7 +19,7 @@ auto& pcSerial  = Serial;
 constexpr std::array<uint8_t, 3> CANDIDATE_IDS = {1, 2, 3};
 constexpr int      ENCODER_RES = 12;                        // 12-bit absolute encoder
 constexpr int32_t  POS_MAX     = (1L << ENCODER_RES) - 1;   // 4095
-constexpr uint32_t PROFILE_VEL = 15;
+constexpr uint32_t PROFILE_VEL = 7;     // x 0.229 rpm = ~1.6 rpm (was 15; halved, rounded down)
 constexpr unsigned long STATE_PERIOD_MS = 50;               // 20 Hz
 constexpr uint32_t READ_TIMEOUT_MS = 10;
 
