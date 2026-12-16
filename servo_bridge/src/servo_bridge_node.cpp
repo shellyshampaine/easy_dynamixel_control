@@ -50,7 +50,7 @@ struct JointCalib {
   double max;
 };
 constexpr int32_t kGripperClosedTick = 1800;  // value 0
-constexpr int32_t kGripperOpenTick = 1200;    // value 1
+constexpr int32_t kGripperOpenTick = 542;    // value 1 (found experimentally)
 
 constexpr std::array<JointCalib, kMaxServos> kJoints = {{
     // joint1: upright (tick 2041) = pi/2, tick 3065 = 0; +-pi/2 around upright -> ticks 1017..3065
@@ -58,7 +58,7 @@ constexpr std::array<JointCalib, kMaxServos> kJoints = {{
     // joint2: tick 1835 = 0; +-pi/2 around it -> ticks 811..2859
     {1835, +1, kTickToRad, -M_PI / 2.0, M_PI / 2.0},
     // gripper: tick 1800 = 0 (closed), tick 1200 = 1 (open); only ticks 1200..1800 reachable
-    {kGripperClosedTick, -1, 1.0 / (kGripperClosedTick - kGripperOpenTick), 0.0, 1.0},
+    {kGripperClosedTick, -1, 1.0 / (kGripperClosedTick - kGripperOpenTick), 0.0, 1.2},
 }};
 
 // Converts a raw Present Velocity (1 unit = 0.229 rpm) to encoder ticks per second.
